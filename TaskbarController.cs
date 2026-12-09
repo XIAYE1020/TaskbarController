@@ -8,6 +8,10 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyProduct("TaskbarController")]
+
 namespace OledTaskbar
 {
     public static class Native
@@ -122,7 +126,7 @@ namespace OledTaskbar
             bool?[] expected = {true,true,true,true,false,false,true,true,false,null,null,null,null,true};
             for (int i = 0; i < cases.Length; i++)
                 if (Decide(cases[i]) != expected[i]) throw new Exception("Policy case failed: " + i);
-            return "PASS: native layouts and 14 display-policy cases.";
+            return "PASS: native layouts and 14 display-policy cases.\r\n" + AwakeController.SelfTest();
         }
     }
 
@@ -130,9 +134,11 @@ namespace OledTaskbar
     {
         internal const string Title = "OLED 任务栏助手";
         internal static readonly string Prefix = "Local\\OledTaskbar_" + WindowsIdentity.GetCurrent().User.Value;
-        internal static readonly string[] Commands = { "toggle", "hide", "show", "auto", "exit" };
+        internal static readonly string[] Commands = { "toggle", "hide", "show", "auto", "exit", "settings" };
+        [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         [STAThread] static int Main(string[] args)
         {
+            SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -152,7 +158,7 @@ namespace OledTaskbar
                 }
                 catch (WaitHandleCannotBeOpenedException) { }
                 if (command == "exit") return 0;
-                if (command != "auto")
+                if (command != "auto" && command != "settings")
                 {
                     Native.SetHidden(command == "toggle" ? !Native.IsHidden() : command == "hide");
                     return 0;
@@ -161,7 +167,14 @@ namespace OledTaskbar
                 using (Mutex mutex = new Mutex(true, Prefix + "_mutex", out created))
                 {
                     if (!created) return 0;
-                    try { using (TrayContext context = new TrayContext()) Application.Run(context); }
+                    try
+                    {
+                        using (TrayContext context = new TrayContext())
+                        {
+                            if (command == "settings") context.ShowMenu();
+                            Application.Run(context);
+                        }
+                    }
                     finally { mutex.ReleaseMutex(); }
                 }
                 return 0;
@@ -174,47 +187,77 @@ namespace OledTaskbar
     {
         readonly NotifyIcon icon;
         readonly System.Drawing.Icon artwork;
-        readonly ContextMenuStrip menu;
+        readonly TrayMenu menu;
         readonly System.Windows.Forms.Timer timer;
         readonly List<EventWaitHandle> signals = new List<EventWaitHandle>();
-        readonly ToolStripMenuItem status, automatic, startup;
+        readonly ToolStripMenuItem status, awakeStatus, automatic, hide, show, startup, keepAwake;
+        readonly AwakeController awake = new AwakeController();
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "OledTaskbarController";
+        const string SettingsKey = @"Software\OledTaskbarController";
         bool auto = true;
-        bool? original;
+        bool keepAwakeEnabled;
+        bool? displayDecision;
         string candidate, lastError;
         int stable;
         public TrayContext()
         {
             foreach (string command in Program.Commands)
                 signals.Add(new EventWaitHandle(false, EventResetMode.AutoReset, Program.Prefix + "_" + command));
-            menu = new ContextMenuStrip();
-            status = new ToolStripMenuItem("正在检测显示器…") { Enabled = false };
-            menu.Items.Add(status);
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsKey))
+                keepAwakeEnabled = key != null && object.Equals(key.GetValue("KeepExternalAwake"), 1);
+            menu = new TrayMenu();
+            status = menu.AddStatus("正在检测显示器…");
+            awakeStatus = menu.AddStatus("屏幕常亮已关闭");
             menu.Items.Add(new ToolStripSeparator());
-            automatic = new ToolStripMenuItem("自动模式：内屏启用时隐藏", null, (s,e) => Handle("auto"));
-            menu.Items.Add(automatic);
-            menu.Items.Add("手动：自动隐藏", null, (s,e) => Handle("hide"));
-            menu.Items.Add("手动：始终显示", null, (s,e) => Handle("show"));
-            menu.Items.Add("切换显示 / 隐藏（暂停自动）", null, (s,e) => Handle("toggle"));
+            automatic = menu.AddItem("自动控制任务栏", (s,e) => Handle("auto"));
+            hide = menu.AddItem("手动自动隐藏", (s,e) => Handle("hide"));
+            show = menu.AddItem("手动始终显示", (s,e) => Handle("show"));
             menu.Items.Add(new ToolStripSeparator());
-            startup = new ToolStripMenuItem("登录 Windows 后自动启动", null, ToggleStartup);
-            menu.Items.Add(startup);
-            menu.Items.Add("查看检测信息", null, (s,e) => { try { MessageBox.Show(Native.Diagnose(), Program.Title); } catch(Exception ex) { Error(ex); } });
-            menu.Items.Add("退出并保留当前设置", null, (s,e) => ExitThread());
-            menu.Items.Add("退出并恢复启动前设置", null, (s,e) => Handle("exit"));
+            keepAwake = menu.AddItem("仅外接屏时保持常亮", ToggleKeepAwake);
+            keepAwake.ToolTipText = "内屏启用时恢复 Windows 的关屏、睡眠和空闲锁屏计时";
+            keepAwake.Checked = keepAwakeEnabled;
+            startup = menu.AddItem("登录 Windows 后自动启动", ToggleStartup);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.AddItem("查看检测信息", (s,e) => {
+                try { MessageBox.Show(Native.Diagnose() + "\r\nKeep-awake enabled: " + keepAwakeEnabled +
+                    "\r\nKeep-awake active: " + awake.Active, Program.Title); }
+                catch(Exception ex) { Error(ex); }
+            });
+            menu.AddItem("退出", (s,e) => Handle("exit"));
             menu.Opening += (s,e) => {
-                try { using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey)) startup.Checked = key != null && key.GetValue(RunName) != null; }
+                try
+                {
+                    menu.ApplyTheme();
+                    using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey))
+                        startup.Checked = key != null && key.GetValue(RunName) != null;
+                }
                 catch (Exception ex) { Error(ex); }
             };
             using (Stream stream = typeof(Program).Assembly.GetManifestResourceStream("TaskbarController.ico"))
                 artwork = new System.Drawing.Icon(stream, SystemInformation.SmallIconSize);
             icon = new NotifyIcon { Icon = artwork, Text = Program.Title, ContextMenuStrip = menu, Visible = true };
+            icon.MouseClick += (s,e) => { if (e.Button == MouseButtons.Left) ShowMenu(); };
             icon.DoubleClick += (s,e) => Handle("toggle");
             timer = new System.Windows.Forms.Timer { Interval = 2000 };
             timer.Tick += Tick;
             timer.Start();
             Tick(null, EventArgs.Empty);
+        }
+        internal void ShowMenu() { menu.Show(Cursor.Position); }
+
+        void ToggleKeepAwake(object sender, EventArgs e)
+        {
+            try
+            {
+                bool enabled = !keepAwakeEnabled;
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SettingsKey))
+                    key.SetValue("KeepExternalAwake", enabled ? 1 : 0, RegistryValueKind.DWord);
+                keepAwakeEnabled = enabled;
+                keepAwake.Checked = enabled;
+                Tick(null, EventArgs.Empty);
+            }
+            catch (Exception ex) { Error(ex); }
         }
         void Error(Exception ex)
         {
@@ -230,11 +273,11 @@ namespace OledTaskbar
         {
             try
             {
-                if (command == "auto") { auto = true; candidate = null; stable = 0; }
-                else if (command == "exit") { if (original.HasValue) Native.SetHidden(original.Value); ExitThread(); return; }
+                if (command == "auto") auto = true;
+                else if (command == "settings") { ShowMenu(); return; }
+                else if (command == "exit") { awake.Release(); ExitThread(); return; }
                 else
                 {
-                    if (!original.HasValue) original = Native.IsHidden();
                     auto = false;
                     Native.SetHidden(command == "toggle" ? !Native.IsHidden() : command == "hide");
                 }
@@ -248,29 +291,45 @@ namespace OledTaskbar
                 if (signals[i].WaitOne(0)) { Handle(Program.Commands[i]); if (Program.Commands[i] == "exit") return; }
             try
             {
-                if (!original.HasValue) original = Native.IsHidden();
-                if (auto)
-                {
-                    int[] tech = Native.Technologies();
-                    string key = string.Join(",", Array.ConvertAll(tech, x => x.ToString()));
-                    if (candidate != key) { candidate = key; stable = 1; }
-                    else stable = Math.Min(stable + 1, 2);
-                    bool? decision = Native.Decide(tech);
-                    if (!decision.HasValue) throw new InvalidOperationException("未识别出可靠的屏幕类型，保留当前设置");
-                    if (stable < 2) { status.Text = "等待显示器连接稳定…"; return; }
-                    Native.SetHidden(decision.Value);
-                }
+                int[] tech = Native.Technologies();
+                string key = string.Join(",", Array.ConvertAll(tech, x => x.ToString()));
+                if (candidate != key) { candidate = key; stable = 1; }
+                else stable = Math.Min(stable + 1, 2);
+                displayDecision = Native.Decide(tech);
+                awake.Update(keepAwakeEnabled, displayDecision, stable >= 2);
+                if (!displayDecision.HasValue) throw new InvalidOperationException("未识别出可靠的屏幕类型，保留任务栏设置并暂停常亮");
+                if (stable < 2) { status.Text = "等待显示器连接稳定…"; UpdateAwakeStatus(); return; }
+                if (auto) Native.SetHidden(displayDecision.Value);
                 UpdateStatus();
                 lastError = null;
             }
-            catch (Exception ex) { candidate = null; stable = 0; Error(ex); }
+            catch (Exception ex)
+            {
+                candidate = null;
+                stable = 0;
+                displayDecision = null;
+                try { awake.Release(); }
+                catch (Exception releaseError) { Error(releaseError); return; }
+                UpdateAwakeStatus();
+                Error(ex);
+            }
         }
         void UpdateStatus()
         {
             automatic.Checked = auto;
-            string text = (auto ? "自动模式" : "手动模式（自动已暂停）") + " · " + (Native.IsHidden() ? "任务栏自动隐藏" : "任务栏始终显示");
+            bool hidden = Native.IsHidden();
+            hide.Checked = !auto && hidden;
+            show.Checked = !auto && !hidden;
+            string text = (displayDecision == true ? "内屏已启用" : displayDecision == false ? "仅外接屏" : "检测显示器中") +
+                " · " + (hidden ? "任务栏自动隐藏" : "任务栏始终显示");
             status.Text = text;
-            icon.Text = text;
+            icon.Text = (auto ? "自动 · " : "手动 · ") + text;
+            UpdateAwakeStatus();
+        }
+        void UpdateAwakeStatus()
+        {
+            awakeStatus.Text = !keepAwakeEnabled ? "屏幕常亮已关闭" : awake.Active ? "屏幕常亮生效中" :
+                displayDecision == true ? "内屏已启用 · 常亮已暂停" : "屏幕常亮待机中";
         }
         void ToggleStartup(object sender, EventArgs e)
         {
@@ -288,8 +347,13 @@ namespace OledTaskbar
         {
             if (disposing)
             {
-                timer.Stop(); timer.Dispose(); icon.Visible = false; icon.Dispose(); artwork.Dispose(); menu.Dispose();
-                foreach (EventWaitHandle signal in signals) signal.Dispose();
+                timer.Stop();
+                try { awake.Dispose(); }
+                finally
+                {
+                    timer.Dispose(); icon.Visible = false; icon.Dispose(); artwork.Dispose(); menu.Dispose();
+                    foreach (EventWaitHandle signal in signals) signal.Dispose();
+                }
             }
             base.Dispose(disposing);
         }
