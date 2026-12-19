@@ -8,8 +8,8 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.0.1.0")]
 [assembly: System.Reflection.AssemblyProduct("TaskbarController")]
 
 namespace OledTaskbar
@@ -244,7 +244,7 @@ namespace OledTaskbar
             timer.Start();
             Tick(null, EventArgs.Empty);
         }
-        internal void ShowMenu() { menu.Show(Cursor.Position); }
+        internal void ShowMenu() { menu.ShowFromTray(Cursor.Position); }
 
         void ToggleKeepAwake(object sender, EventArgs e)
         {

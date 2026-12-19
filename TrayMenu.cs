@@ -9,9 +9,13 @@ namespace OledTaskbar
 {
     sealed class TrayMenu : ContextMenuStrip
     {
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr window);
+
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
+        readonly NativeWindow menuOwner = new NativeWindow();
         readonly Font menuFont = (Font)SystemFonts.MenuFont.Clone();
         bool dark;
 
@@ -23,6 +27,15 @@ namespace OledTaskbar
             Padding = new Padding(3);
             AccessibleName = Program.Title;
             ApplyTheme();
+        }
+
+        public void ShowFromTray(Point position)
+        {
+            // NotifyIcon activates its own hidden window for right-clicks. Manual
+            // popups also need an active window for WinForms to handle focus loss and Esc.
+            if (menuOwner.Handle == IntPtr.Zero) menuOwner.CreateHandle(new CreateParams());
+            SetForegroundWindow(menuOwner.Handle);
+            Show(position);
         }
 
         public ToolStripMenuItem AddItem(string text, EventHandler action)
@@ -75,7 +88,11 @@ namespace OledTaskbar
         protected override void Dispose(bool disposing)
         {
             base.Dispose(disposing);
-            if (disposing) menuFont.Dispose();
+            if (disposing)
+            {
+                if (menuOwner.Handle != IntPtr.Zero) menuOwner.DestroyHandle();
+                menuFont.Dispose();
+            }
         }
     }
 
